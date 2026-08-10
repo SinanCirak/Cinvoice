@@ -1385,6 +1385,10 @@ button:focus-visible {
   align-items: center;
 }
 
+.payment-controls--usd {
+  grid-template-columns: minmax(260px, 1.4fr) minmax(150px, 0.8fr) minmax(135px, 0.7fr) minmax(150px, 0.8fr) minmax(100px, auto);
+}
+
 .payment-meta {
   white-space: nowrap;
 }

@@ -63,6 +63,8 @@ type DraftInvoiceLine = CatalogItem & {
   customPrice: number
 }
 
+type InvoiceCurrency = 'CAD' | 'USD'
+
 type InvoiceRecord = {
   id: string
   invoiceNumber: string
@@ -72,8 +74,11 @@ type InvoiceRecord = {
   dueDate: string
   totalAmount: number
   paidAmount: number
+  paidAmountCad: number
+  currency: InvoiceCurrency
+  cadExchangeRate: number
   status: 'Draft' | 'Open' | 'Partial' | 'Paid' | 'Overdue'
-  paymentChannel?: 'Interac e-Transfer' | 'E-Transfer' | 'Interac' | 'Bank Transfer' | 'Credit Card' | 'Cash'
+  paymentChannel?: 'Stripe' | 'Interac e-Transfer' | 'E-Transfer' | 'Interac' | 'Bank Transfer' | 'Credit Card' | 'Cash'
   pdfObjectKey?: string
   subtotal?: number
   tax?: number
@@ -113,6 +118,8 @@ type InvoiceMeta = {
   notes: string
   discount: number
   shipping: number
+  currency: InvoiceCurrency
+  cadExchangeRate: number
 }
 
 const APP_BRAND = 'CInvoice'
@@ -338,8 +345,33 @@ function escapeRegExp(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function formatUsd(n: number): string {
-  return `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+function formatMoney(n: number, currency: InvoiceCurrency): string {
+  return `${currency} $${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
+function formatCad(n: number): string {
+  return formatMoney(n, 'CAD')
+}
+
+function invoiceCadRate(invoice: Pick<InvoiceRecord, 'currency' | 'cadExchangeRate'>): number {
+  return invoice.currency === 'CAD' ? 1 : invoice.cadExchangeRate > 0 ? invoice.cadExchangeRate : 1
+}
+
+function invoiceTotalCad(invoice: InvoiceRecord): number {
+  return invoice.totalAmount * invoiceCadRate(invoice)
+}
+
+function invoicePaidCad(invoice: InvoiceRecord): number {
+  if (invoice.currency === 'CAD') return invoice.paidAmount
+  return invoice.paidAmountCad >= 0 ? invoice.paidAmountCad : invoice.paidAmount * invoiceCadRate(invoice)
+}
+
+function invoicePendingCad(invoice: InvoiceRecord): number {
+  return invoiceRemainingAmount(invoice) * invoiceCadRate(invoice)
+}
+
+function invoiceTaxCad(invoice: InvoiceRecord): number {
+  return invoiceTaxAmount(invoice) * invoiceCadRate(invoice)
 }
 
 function isStrongPassword(password: string): boolean {
@@ -634,9 +666,9 @@ function buildDashboardBuckets(
     for (const inv of invoices) {
       const t = parseIssueDateMs(inv.issueDate)
       if (t >= startMs && t <= endMs) {
-        billed += inv.totalAmount
-        paid += inv.paidAmount
-        tax += invoiceTaxAmount(inv)
+        billed += invoiceTotalCad(inv)
+        paid += invoicePaidCad(inv)
+        tax += invoiceTaxCad(inv)
       }
     }
     return { billed, paid, tax }
@@ -693,6 +725,8 @@ function createInvoiceMetaFromProfile(profile: CompanyProfile, invoices: Invoice
     notes: '',
     discount: 0,
     shipping: 0,
+    currency: 'CAD',
+    cadExchangeRate: 1,
   }
 }
 
@@ -749,7 +783,23 @@ function freshWorkspaceFromLegacyProfile(): LoadedWorkspaceState {
 function normalizeWorkspace(parsed: StoredWorkspaceV1): LoadedWorkspaceState {
   const profile: CompanyProfile = { ...initialProfile, ...(parsed.profile ?? {}) }
   const catalog: CatalogItem[] = Array.isArray(parsed.catalog) ? parsed.catalog : []
-  const invoices: InvoiceRecord[] = Array.isArray(parsed.invoices) ? parsed.invoices : []
+  const invoices: InvoiceRecord[] = Array.isArray(parsed.invoices)
+    ? parsed.invoices.map((invoice) => {
+        const currency: InvoiceCurrency = invoice.currency === 'USD' ? 'USD' : 'CAD'
+        const cadExchangeRate = currency === 'USD' && Number(invoice.cadExchangeRate) > 0
+          ? Number(invoice.cadExchangeRate)
+          : 1
+        return {
+          ...invoice,
+          currency,
+          cadExchangeRate,
+          paidAmountCad:
+            typeof invoice.paidAmountCad === 'number'
+              ? invoice.paidAmountCad
+              : invoice.paidAmount * cadExchangeRate,
+        }
+      })
+    : []
   const clients: ClientRecord[] = Array.isArray(parsed.clients)
     ? parsed.clients.map((client) => ({ ...client, country: client.country === 'US' ? 'US' : 'CA' }))
     : []
@@ -1140,10 +1190,20 @@ function App() {
         ? 'Loading workspace…'
         : undefined)
 
+  const selectedClient = useMemo(
+    () => clients.find((client) => client.id === selectedClientId),
+    [clients, selectedClientId],
+  )
+  const isUsCustomer = selectedClient?.country === 'US'
+  const invoiceDraftLines = useMemo(
+    () => isUsCustomer ? draftLines.map((line) => ({ ...line, taxRate: 0 })) : draftLines,
+    [draftLines, isUsCustomer],
+  )
+
   const totals = useMemo(() => {
-    const subTotalRaw = draftLines.reduce((acc, line) => acc + line.quantity * line.customPrice, 0)
+    const subTotalRaw = invoiceDraftLines.reduce((acc, line) => acc + line.quantity * line.customPrice, 0)
     const discountedSubTotal = Math.max(0, subTotalRaw - meta.discount)
-    const taxByRate = aggregateTaxByRate(draftLines)
+    const taxByRate = aggregateTaxByRate(invoiceDraftLines)
     const taxTotal = taxByRate.reduce((acc, row) => acc + row.amount, 0)
     return {
       subTotalRaw,
@@ -1152,7 +1212,7 @@ function App() {
       taxByRate,
       grandTotal: discountedSubTotal + taxTotal + meta.shipping,
     }
-  }, [draftLines, meta.discount, meta.shipping])
+  }, [invoiceDraftLines, meta.discount, meta.shipping])
 
   const addCatalogItem = (itemId: number) => {
     const picked = catalog.find((item) => item.id === itemId)
@@ -1179,13 +1239,17 @@ function App() {
   }
 
   const exportPdf = async () => {
+    if (meta.currency === 'USD' && meta.cadExchangeRate <= 0) {
+      throw new Error('Enter the CAD exchange rate before exporting a USD invoice.')
+    }
     const { jsPDF } = await import('jspdf')
     const doc = new jsPDF()
+    const invoiceMoney = (amount: number) => `${meta.currency} $${amount.toFixed(2)}`
     const PW = doc.internal.pageSize.getWidth()
     const mL = 14
     const mR = 14
     const W = PW - mL - mR
-    const taxBreakdown = totals.taxByRate.filter((t) => t.amount >= 0.005)
+    const taxBreakdown = isUsCustomer ? totals.taxByRate : totals.taxByRate.filter((t) => t.amount >= 0.005)
 
     const headerTop = 6
     const headerH = 42
@@ -1353,7 +1417,7 @@ function App() {
     if (clientGstHstNumber) {
       doc.setFontSize(8.5)
       doc.setTextColor(71, 85, 105)
-      doc.text(`GST/HST: ${clientGstHstNumber}`, mL + 2, clientBottom)
+      doc.text(`${billToClient?.country === 'US' ? 'Tax ID' : 'GST/HST'}: ${clientGstHstNumber}`, mL + 2, clientBottom)
       clientBottom += 4.5
     }
 
@@ -1367,6 +1431,7 @@ function App() {
       ['ISSUE DATE', meta.issueDate],
       ['DUE DATE', meta.dueDate],
       ['STATUS', meta.status],
+      ['CURRENCY', meta.currency],
     ]
     for (const [lab, val] of metaRows) {
       doc.setFillColor(...PDF_BRAND.metaFill)
@@ -1397,17 +1462,17 @@ function App() {
       doc.text('DESCRIPTION', mL + 2, headerTop + 5.2)
       doc.text('QTY', mL + 96, headerTop + 5.2)
       doc.text('RATE', mL + 112, headerTop + 5.2)
-      doc.text('TAX (HST/GST)', mL + 134, headerTop + 5.2)
+      doc.text(isUsCustomer ? 'TAX (0%)' : 'TAX (HST/GST)', mL + 134, headerTop + 5.2)
       doc.text('AMOUNT', mL + W - 2, headerTop + 5.2, { align: 'right' })
       doc.setFont('helvetica', 'normal')
       return headerTop + 12
     }
 
     let y = drawLineItemsHeader(startY)
-    draftLines.forEach((line) => {
+    invoiceDraftLines.forEach((line) => {
       const amount = line.quantity * line.customPrice
       const rowTax = amount * (line.taxRate / 100)
-      const taxBits = doc.splitTextToSize(`$${rowTax.toFixed(2)}\n${taxLabelForRate(line.taxRate)}`, 36)
+      const taxBits = doc.splitTextToSize(`${invoiceMoney(rowTax)}\n${taxLabelForRate(line.taxRate)}`, 36)
       const rowH = Math.max(9, taxBits.length * 3.4 + 5)
       if (y + rowH > PAGE_SAFE) {
         doc.addPage()
@@ -1417,13 +1482,13 @@ function App() {
       doc.setFontSize(9)
       doc.text(line.name, mL + 2, y, { maxWidth: 78 })
       doc.text(`${line.quantity} ${line.unit}`, mL + 96, y)
-      doc.text(`$${line.customPrice.toFixed(2)}`, mL + 112, y)
+      doc.text(invoiceMoney(line.customPrice), mL + 112, y)
       doc.setFontSize(7.5)
       doc.setTextColor(71, 85, 105)
       doc.text(taxBits, mL + 134, y - 0.5)
       doc.setFontSize(9)
       doc.setTextColor(31, 41, 55)
-      doc.text(`$${amount.toFixed(2)}`, mL + W - 2, y, { align: 'right' })
+      doc.text(invoiceMoney(amount), mL + W - 2, y, { align: 'right' })
       y += rowH
     })
 
@@ -1492,26 +1557,26 @@ function App() {
       doc.text(val, payR, ty, { align: 'right' })
       ty += 5.5
     }
-    moneyRow('Subtotal (before tax)', `$${totals.subTotalRaw.toFixed(2)}`)
+    moneyRow('Subtotal (before tax)', invoiceMoney(totals.subTotalRaw))
     const discountCell =
-      meta.discount > 0 ? `-$${meta.discount.toFixed(2)}` : `$${meta.discount.toFixed(2)}`
+      meta.discount > 0 ? `-${invoiceMoney(meta.discount)}` : invoiceMoney(meta.discount)
     moneyRow('Discount', discountCell)
     if (taxBreakdown.length === 0) {
-      moneyRow('Tax', '$0.00')
+      moneyRow('Tax', invoiceMoney(0))
     } else {
       for (const t of taxBreakdown) {
-        moneyRow(t.label, `$${t.amount.toFixed(2)}`)
+        moneyRow(t.label, invoiceMoney(t.amount))
       }
     }
-    moneyRow('Shipping', `$${meta.shipping.toFixed(2)}`)
+    moneyRow('Shipping', invoiceMoney(meta.shipping))
 
     doc.setFillColor(...PDF_BRAND.totalBar)
     doc.rect(bx, ty - 0.5, bw, 9, 'F')
     doc.setTextColor(255, 255, 255)
     doc.setFont('helvetica', 'bold')
     doc.setFontSize(11)
-    doc.text('TOTAL DUE', lblX, ty + 5.5)
-    doc.text(`$${totals.grandTotal.toFixed(2)}`, payR, ty + 5.5, { align: 'right' })
+    doc.text(`TOTAL DUE (${meta.currency})`, lblX, ty + 5.5)
+    doc.text(invoiceMoney(totals.grandTotal), payR, ty + 5.5, { align: 'right' })
 
     const footerY = PH - 8
     const totalPages = doc.getNumberOfPages()
@@ -1580,7 +1645,7 @@ function App() {
     const statusForRow: InvoiceRecord['status'] =
       meta.status === 'Draft' ? 'Open' : (meta.status as InvoiceRecord['status'])
 
-    const invoiceLines = draftLines.map((line) => ({
+    const invoiceLines = invoiceDraftLines.map((line) => ({
       name: line.name,
       unit: line.unit,
       quantity: line.quantity,
@@ -1599,13 +1664,20 @@ function App() {
       subtotal: Math.round(totals.subTotal * 100) / 100,
       tax: Math.round(totals.taxTotal * 100) / 100,
       paidAmount: 0,
+      paidAmountCad: 0,
+      currency: meta.currency,
+      cadExchangeRate: meta.currency === 'CAD' ? 1 : meta.cadExchangeRate,
       status: statusForRow,
       lines: invoiceLines,
       ...(objectKey ? { pdfObjectKey: objectKey } : {}),
     }
 
     const nextInvoices = [...invoices, newRecord]
-    const nextMeta = createInvoiceMetaFromProfile(profile, nextInvoices)
+    const nextMeta: InvoiceMeta = {
+      ...createInvoiceMetaFromProfile(profile, nextInvoices),
+      currency: meta.currency,
+      cadExchangeRate: meta.currency === 'CAD' ? 1 : meta.cadExchangeRate,
+    }
 
     const snapshot: StoredWorkspaceV1 = {
       profile,
@@ -1823,6 +1895,7 @@ function App() {
                   updateLine={updateLine}
                   removeLine={removeLine}
                   totals={totals}
+                  isUsCustomer={isUsCustomer}
                   exportPdf={exportPdf}
                   invoiceNumberEditedRef={invoiceNumberEditedRef}
                 />
@@ -1857,11 +1930,11 @@ function Dashboard({ invoices }: { invoices: InvoiceRecord[] }) {
     [invoices],
   )
 
-  const totalBilled = useMemo(() => invoices.reduce((a, i) => a + i.totalAmount, 0), [invoices])
-  const totalPaid = useMemo(() => invoices.reduce((a, i) => a + i.paidAmount, 0), [invoices])
-  const totalTax = useMemo(() => invoices.reduce((a, i) => a + invoiceTaxAmount(i), 0), [invoices])
+  const totalBilled = useMemo(() => invoices.reduce((a, i) => a + invoiceTotalCad(i), 0), [invoices])
+  const totalPaid = useMemo(() => invoices.reduce((a, i) => a + invoicePaidCad(i), 0), [invoices])
+  const totalTax = useMemo(() => invoices.reduce((a, i) => a + invoiceTaxCad(i), 0), [invoices])
   const pendingReceivables = useMemo(
-    () => invoices.reduce((a, i) => a + Math.max(0, i.totalAmount - i.paidAmount), 0),
+    () => invoices.reduce((a, i) => a + invoicePendingCad(i), 0),
     [invoices],
   )
   const openInvoiceCount = useMemo(
@@ -1870,7 +1943,7 @@ function Dashboard({ invoices }: { invoices: InvoiceRecord[] }) {
   )
 
   const issuedToday = useMemo(
-    () => invoices.filter((i) => i.issueDate === todayStr).reduce((a, i) => a + i.totalAmount, 0),
+    () => invoices.filter((i) => i.issueDate === todayStr).reduce((a, i) => a + invoiceTotalCad(i), 0),
     [invoices, todayStr],
   )
 
@@ -1893,7 +1966,7 @@ function Dashboard({ invoices }: { invoices: InvoiceRecord[] }) {
     () =>
       invoices
         .filter((i) => i.status === 'Overdue')
-        .reduce((a, i) => a + Math.max(0, i.totalAmount - i.paidAmount), 0),
+        .reduce((a, i) => a + invoicePendingCad(i), 0),
     [invoices],
   )
 
@@ -1904,8 +1977,8 @@ function Dashboard({ invoices }: { invoices: InvoiceRecord[] }) {
         client: inv.client,
         status: inv.status,
         due: inv.dueDate,
-        amount: formatUsd(inv.totalAmount),
-        pending: formatUsd(Math.max(0, inv.totalAmount - inv.paidAmount)),
+        amount: formatMoney(inv.totalAmount, inv.currency),
+        pending: formatMoney(Math.max(0, inv.totalAmount - inv.paidAmount), inv.currency),
       })),
     [sortedByIssue],
   )
@@ -1934,23 +2007,23 @@ function Dashboard({ invoices }: { invoices: InvoiceRecord[] }) {
 
       <div className="stats-grid dashboard-finance-grid">
         <article className="card kpi-card">
-          <p className="muted">Total billed</p>
-          <h3>{formatUsd(totalBilled)}</h3>
+          <p className="muted">Total billed (CAD)</p>
+          <h3>{formatCad(totalBilled)}</h3>
           <p className="tiny">{hasData ? `${invoices.length} invoice${invoices.length === 1 ? '' : 's'} all time` : 'No invoices yet'}</p>
         </article>
         <article className="card kpi-card">
-          <p className="muted">Payments received</p>
-          <h3 className="kpi-up">{formatUsd(totalPaid)}</h3>
+          <p className="muted">Payments received (CAD)</p>
+          <h3 className="kpi-up">{formatCad(totalPaid)}</h3>
           <p className="tiny">Collection rate {collectionRate}</p>
         </article>
         <article className="card kpi-card">
-          <p className="muted">Pending receivables</p>
-          <h3 className="danger">{formatUsd(pendingReceivables)}</h3>
+          <p className="muted">Pending receivables (CAD)</p>
+          <h3 className="danger">{formatCad(pendingReceivables)}</h3>
           <p className="tiny">{openInvoiceCount} open / partial / overdue</p>
         </article>
         <article className="card kpi-card">
-          <p className="muted">Total HST/GST</p>
-          <h3>{formatUsd(totalTax)}</h3>
+          <p className="muted">Total HST/GST (CAD)</p>
+          <h3>{formatCad(totalTax)}</h3>
           <p className="tiny">Tax on issued invoice totals</p>
         </article>
       </div>
@@ -1992,12 +2065,12 @@ function Dashboard({ invoices }: { invoices: InvoiceRecord[] }) {
                 <div className="bar-group">
                   <div
                     className="bar bar-billed"
-                    title={`Billed ${formatUsd(bucket.billed)}`}
+                    title={`Billed ${formatCad(bucket.billed)}`}
                     style={{ height: `${Math.max(4, Math.round((bucket.billed / maxChartValue) * 88))}px` }}
                   />
                   <div
                     className="bar bar-paid"
-                    title={`Received ${formatUsd(bucket.paid)}`}
+                    title={`Received ${formatCad(bucket.paid)}`}
                     style={{ height: `${Math.max(4, Math.round((bucket.paid / maxChartValue) * 88))}px` }}
                   />
                 </div>
@@ -2006,15 +2079,15 @@ function Dashboard({ invoices }: { invoices: InvoiceRecord[] }) {
             ))}
           </div>
           <div className="dashboard-period-summary">
-            <span>Billed {formatUsd(periodBilled)}</span>
-            <span>Received {formatUsd(periodPaid)}</span>
-            <span>Tax {formatUsd(periodTax)}</span>
+            <span>Billed {formatCad(periodBilled)}</span>
+            <span>Received {formatCad(periodPaid)}</span>
+            <span>Tax {formatCad(periodTax)}</span>
           </div>
         </div>
         <div className="card">
           <div className="dashboard-panel-head">
             <h3>Collections snapshot</h3>
-            <span className="mini-trend">Today {formatUsd(issuedToday)}</span>
+            <span className="mini-trend">Today {formatCad(issuedToday)}</span>
           </div>
           <div className="kpi-list">
             <div className="kpi-row">
@@ -2023,15 +2096,15 @@ function Dashboard({ invoices }: { invoices: InvoiceRecord[] }) {
             </div>
             <div className="kpi-row">
               <span>Overdue exposure</span>
-              <strong className="danger">{formatUsd(overdueExposure)}</strong>
+              <strong className="danger">{formatCad(overdueExposure)}</strong>
             </div>
             <div className="kpi-row">
               <span>Pending payments</span>
-              <strong>{formatUsd(pendingReceivables)}</strong>
+              <strong>{formatCad(pendingReceivables)}</strong>
             </div>
             <div className="kpi-row">
               <span>Tax in selected period</span>
-              <strong>{formatUsd(periodTax)}</strong>
+              <strong>{formatCad(periodTax)}</strong>
             </div>
           </div>
         </div>
@@ -2973,6 +3046,7 @@ function CreateInvoicePage({
   updateLine,
   removeLine,
   totals,
+  isUsCustomer,
   exportPdf,
   invoiceNumberEditedRef,
 }: {
@@ -3000,6 +3074,7 @@ function CreateInvoicePage({
     grandTotal: number
     taxByRate: { rate: number; amount: number; label: string }[]
   }
+  isUsCustomer: boolean
   exportPdf: () => Promise<void>
   invoiceNumberEditedRef: MutableRefObject<boolean>
 }) {
@@ -3035,7 +3110,7 @@ function CreateInvoicePage({
     if (key === 'invoiceNumber') {
       invoiceNumberEditedRef.current = true
     }
-    if (key === 'discount' || key === 'shipping') {
+    if (key === 'discount' || key === 'shipping' || key === 'cadExchangeRate') {
       setMeta({ ...meta, [key]: Number(value) || 0 })
       return
     }
@@ -3070,6 +3145,14 @@ function CreateInvoicePage({
     setClientName(label)
     setClientGstHstNumber(client.gstHstNumber || '')
     setSelectedClientId(client.id)
+    setMeta((prev) => ({
+      ...prev,
+      currency: client.country === 'US' ? 'USD' : 'CAD',
+      cadExchangeRate:
+        client.country === 'US'
+          ? prev.currency === 'USD' && prev.cadExchangeRate > 0 ? prev.cadExchangeRate : 0
+          : 1,
+    }))
     setShowClientOptions(false)
   }
 
@@ -3262,6 +3345,35 @@ function CreateInvoicePage({
                 </select>
               </label>
               <label>
+                Currency
+                <select
+                  value={meta.currency}
+                  onChange={(e) =>
+                    setMeta((prev) => ({
+                      ...prev,
+                      currency: e.target.value as InvoiceCurrency,
+                      cadExchangeRate: e.target.value === 'CAD' ? 1 : prev.cadExchangeRate,
+                    }))
+                  }
+                >
+                  <option value="CAD">CAD</option>
+                  <option value="USD">USD</option>
+                </select>
+              </label>
+              {meta.currency === 'USD' && (
+                <label>
+                  Invoice rate (1 USD in CAD)
+                  <input
+                    type="number"
+                    value={meta.cadExchangeRate || ''}
+                    onChange={(e) => updateMeta('cadExchangeRate', e.target.value)}
+                    placeholder="1.3800"
+                    min="0.0001"
+                    step="0.0001"
+                  />
+                </label>
+              )}
+              <label>
                 Discount
                 <input
                   type="number"
@@ -3287,7 +3399,7 @@ function CreateInvoicePage({
                   </option>
                   {catalog.map((item) => (
                     <option key={item.id} value={item.id}>
-                      {item.name} (${item.defaultPrice})
+                      {item.name} ({formatMoney(item.defaultPrice, meta.currency)})
                     </option>
                   ))}
                 </select>
@@ -3298,7 +3410,9 @@ function CreateInvoicePage({
           <div className="card">
             <h3>Line items</h3>
             <p className="muted" style={{ marginTop: 0 }}>
-              Per-line HST/GST uses each catalog item tax rate.
+              {isUsCustomer
+                ? 'US customer: GST/HST is automatically set to 0%.'
+                : 'Per-line HST/GST uses each catalog item tax rate.'}
             </p>
             <div className="table-scroll">
               <p className="mobile-table-scroll-hint">Swipe for all columns</p>
@@ -3307,7 +3421,7 @@ function CreateInvoicePage({
                 <span>Description</span>
                 <span>Qty</span>
                 <span>Rate</span>
-                <span>Tax (HST/GST)</span>
+                <span>{isUsCustomer ? 'Tax (0%)' : 'Tax (HST/GST)'}</span>
                 <span>Line</span>
                 <span>Tax $</span>
                 <span />
@@ -3320,7 +3434,8 @@ function CreateInvoicePage({
               )}
               {draftLines.map((line, index) => {
                 const lineSub = line.quantity * line.customPrice
-                const lineTax = lineSub * (line.taxRate / 100)
+                const effectiveTaxRate = isUsCustomer ? 0 : line.taxRate
+                const lineTax = lineSub * (effectiveTaxRate / 100)
                 return (
                   <div key={`${line.id}-${index}`} className="invoice-line-row">
                     <span>{line.name}</span>
@@ -3335,11 +3450,11 @@ function CreateInvoicePage({
                       onChange={(e) => updateLine(index, 'customPrice', Number(e.target.value))}
                     />
                     <div className="invoice-tax-cell">
-                      <strong>{taxShortLabel(line.taxRate)}</strong>
-                      <small>{taxLabelForRate(line.taxRate)}</small>
+                      <strong>{taxShortLabel(effectiveTaxRate)}</strong>
+                      <small>{taxLabelForRate(effectiveTaxRate)}</small>
                     </div>
-                    <span>${lineSub.toFixed(2)}</span>
-                    <span>${lineTax.toFixed(2)}</span>
+                    <span>{formatMoney(lineSub, meta.currency)}</span>
+                    <span>{formatMoney(lineTax, meta.currency)}</span>
                     <button type="button" onClick={() => removeLine(index)}>
                       Remove
                     </button>
@@ -3382,14 +3497,14 @@ function CreateInvoicePage({
           </div>
           <div className="summary-row">
             <span>Subtotal</span>
-            <strong>${totals.subTotalRaw.toFixed(2)}</strong>
+            <strong>{formatMoney(totals.subTotalRaw, meta.currency)}</strong>
           </div>
           <div className="summary-row">
             <span>Discount</span>
             <strong>
               {meta.discount > 0
-                ? `-$${meta.discount.toFixed(2)}`
-                : `$${meta.discount.toFixed(2)}`}
+                ? `-${formatMoney(meta.discount, meta.currency)}`
+                : formatMoney(meta.discount, meta.currency)}
             </strong>
           </div>
           {totals.taxByRate.filter((t) => t.amount >= 0.005).length === 0 && (
@@ -3399,24 +3514,24 @@ function CreateInvoicePage({
             </div>
           )}
           {totals.taxByRate
-            .filter((t) => t.amount >= 0.005)
+            .filter((t) => isUsCustomer || t.amount >= 0.005)
             .map((t) => (
               <div key={t.rate} className="summary-row">
                 <span>{t.label}</span>
-                <strong>${t.amount.toFixed(2)}</strong>
+                <strong>{formatMoney(t.amount, meta.currency)}</strong>
               </div>
             ))}
           <div className="summary-row">
             <span>Shipping</span>
-            <strong>${meta.shipping.toFixed(2)}</strong>
+            <strong>{formatMoney(meta.shipping, meta.currency)}</strong>
           </div>
           <div className="summary-row">
             <span>Net Before Tax & Shipping</span>
-            <strong>${totals.subTotal.toFixed(2)}</strong>
+            <strong>{formatMoney(totals.subTotal, meta.currency)}</strong>
           </div>
           <div className="summary-row total">
             <span>Total Due</span>
-            <strong>${totals.grandTotal.toFixed(2)}</strong>
+            <strong>{formatMoney(totals.grandTotal, meta.currency)}</strong>
           </div>
         </aside>
       </div>
@@ -3562,6 +3677,7 @@ function InvoicesPage({
   onDeleteInvoice: (invoiceId: string, invoiceNumber: string) => Promise<void>
 }) {
   const [paymentAmount, setPaymentAmount] = useState<Record<string, number>>({})
+  const [paymentAmountCad, setPaymentAmountCad] = useState<Record<string, number>>({})
   const [paymentChannel, setPaymentChannel] = useState<Record<string, InvoiceRecord['paymentChannel']>>({})
   const [invoiceSearch, setInvoiceSearch] = useState('')
   const [paymentBusyId, setPaymentBusyId] = useState<string | null>(null)
@@ -3577,23 +3693,34 @@ function InvoicesPage({
     dueDate: '',
     totalAmount: 0,
     paidAmount: 0,
+    paidAmountCad: 0,
+    currency: 'CAD' as InvoiceCurrency,
+    cadExchangeRate: 1,
     status: 'Draft' as InvoiceRecord['status'],
     paymentChannel: 'Interac' as NonNullable<InvoiceRecord['paymentChannel']>,
   })
 
   const applyPayment = (invoice: InvoiceRecord) => {
     const amount = paymentAmount[invoice.id] || 0
-    const channel = paymentChannel[invoice.id] || 'Interac'
+    const depositedCad = invoice.currency === 'CAD' ? amount : paymentAmountCad[invoice.id] || 0
+    const channel = paymentChannel[invoice.id] || (invoice.currency === 'USD' ? 'Stripe' : 'Interac')
     if (amount <= 0 || isInvoiceFullyPaid(invoice)) return
+    if (invoice.currency === 'USD' && depositedCad <= 0) {
+      setPaymentError('Enter the actual CAD amount deposited by Stripe.')
+      return
+    }
 
     const updated = invoices.map((item) => {
       if (item.id !== invoice.id) return item
-      const nextPaid = Math.min(item.totalAmount, item.paidAmount + amount)
+      const appliedAmount = Math.min(amount, Math.max(0, item.totalAmount - item.paidAmount))
+      const nextPaid = item.paidAmount + appliedAmount
+      const appliedCad = item.currency === 'CAD' ? appliedAmount : depositedCad * (appliedAmount / amount)
       const remaining = item.totalAmount - nextPaid
       const nextStatus: InvoiceRecord['status'] = remaining <= 0.005 ? 'Paid' : nextPaid > 0 ? 'Partial' : 'Open'
       return {
         ...item,
         paidAmount: nextPaid,
+        paidAmountCad: item.currency === 'CAD' ? nextPaid : item.paidAmountCad + appliedCad,
         paymentChannel: channel,
         status: nextStatus,
       }
@@ -3605,6 +3732,7 @@ function InvoicesPage({
       try {
         await onUpdateInvoices(updated)
         setPaymentAmount((prev) => ({ ...prev, [invoice.id]: 0 }))
+        setPaymentAmountCad((prev) => ({ ...prev, [invoice.id]: 0 }))
       } catch (err) {
         setPaymentError(err instanceof Error ? err.message : 'Payment save failed')
       } finally {
@@ -3625,6 +3753,9 @@ function InvoicesPage({
       dueDate: invoice.dueDate,
       totalAmount: invoice.totalAmount,
       paidAmount: invoice.paidAmount,
+      paidAmountCad: invoicePaidCad(invoice),
+      currency: invoice.currency,
+      cadExchangeRate: invoice.cadExchangeRate,
       status: invoice.status,
       paymentChannel: invoice.paymentChannel || 'Interac',
     })
@@ -3645,6 +3776,12 @@ function InvoicesPage({
             dueDate: invoiceEditForm.dueDate,
             totalAmount: Math.max(0, invoiceEditForm.totalAmount),
             paidAmount: Math.max(0, Math.min(invoiceEditForm.paidAmount, invoiceEditForm.totalAmount)),
+            paidAmountCad:
+              invoiceEditForm.currency === 'CAD'
+                ? Math.max(0, Math.min(invoiceEditForm.paidAmount, invoiceEditForm.totalAmount))
+                : Math.max(0, invoiceEditForm.paidAmountCad),
+            currency: invoiceEditForm.currency,
+            cadExchangeRate: invoiceEditForm.currency === 'CAD' ? 1 : Math.max(0, invoiceEditForm.cadExchangeRate),
             status: invoiceEditForm.status,
             paymentChannel: invoiceEditForm.paymentChannel,
           }
@@ -3720,10 +3857,7 @@ function InvoicesPage({
         <article className="card">
           <p className="muted">Open Balance</p>
           <h3>
-            $
-            {invoices
-              .reduce((acc, item) => acc + Math.max(0, item.totalAmount - item.paidAmount), 0)
-              .toFixed(2)}
+            {formatCad(invoices.reduce((acc, item) => acc + invoicePendingCad(item), 0))}
           </h3>
         </article>
         <article className="card">
@@ -3787,7 +3921,7 @@ function InvoicesPage({
                     <span data-label="Status" className={`status-chip status-${invoice.status.toLowerCase()}`}>{invoice.status}</span>
                     <span data-label="Issue">{invoice.issueDate}</span>
                     <span data-label="Due">{invoice.dueDate}</span>
-                    <strong data-label="Total">${invoice.totalAmount.toFixed(2)}</strong>
+                    <strong data-label="Total">{formatMoney(invoice.totalAmount, invoice.currency)}</strong>
                     <span className="invoice-row-actions cell-actions" data-label="Actions">
                       {invoice.pdfObjectKey && isApiConfigured() ? (
                         <button
@@ -3827,13 +3961,14 @@ function InvoicesPage({
                     </span>
                   </div>
                   {!fullyPaid && (
-                  <div className="payment-controls">
+                  <div className={`payment-controls${invoice.currency === 'USD' ? ' payment-controls--usd' : ''}`}>
                     <span className="muted payment-meta">
-                      Paid: ${invoice.paidAmount.toFixed(2)} | Remaining: ${remaining.toFixed(2)}
+                      Paid: {formatMoney(invoice.paidAmount, invoice.currency)} | Remaining:{' '}
+                      {formatMoney(remaining, invoice.currency)} | Received: {formatCad(invoicePaidCad(invoice))}
                     </span>
                     <select
                       className="payment-channel-field"
-                      value={paymentChannel[invoice.id] || invoice.paymentChannel || 'Interac'}
+                      value={paymentChannel[invoice.id] || invoice.paymentChannel || (invoice.currency === 'USD' ? 'Stripe' : 'Interac')}
                       onChange={(e) =>
                         setPaymentChannel((prev) => ({
                           ...prev,
@@ -3841,6 +3976,7 @@ function InvoicesPage({
                         }))
                       }
                     >
+                      <option>Stripe</option>
                       <option>Interac e-Transfer</option>
                       <option>E-Transfer</option>
                       <option>Interac</option>
@@ -3855,10 +3991,23 @@ function InvoicesPage({
                       onChange={(e) =>
                         setPaymentAmount((prev) => ({ ...prev, [invoice.id]: Number(e.target.value) || 0 }))
                       }
-                      placeholder="Payment amount"
+                      placeholder={`Paid amount (${invoice.currency})`}
                       min={0}
                       step="0.01"
                     />
+                    {invoice.currency === 'USD' && (
+                      <input
+                        type="number"
+                        className="payment-amount-field"
+                        value={paymentAmountCad[invoice.id] ?? ''}
+                        onChange={(e) =>
+                          setPaymentAmountCad((prev) => ({ ...prev, [invoice.id]: Number(e.target.value) || 0 }))
+                        }
+                        placeholder="Stripe deposit (CAD)"
+                        min={0}
+                        step="0.01"
+                      />
+                    )}
                     <div className="payment-actions">
                       <button
                         type="button"
@@ -3906,6 +4055,36 @@ function InvoicesPage({
                           </select>
                         </label>
                         <label>
+                          Currency
+                          <select
+                            value={invoiceEditForm.currency}
+                            onChange={(e) =>
+                              setInvoiceEditForm((prev) => ({
+                                ...prev,
+                                currency: e.target.value as InvoiceCurrency,
+                                cadExchangeRate: e.target.value === 'CAD' ? 1 : prev.cadExchangeRate,
+                              }))
+                            }
+                          >
+                            <option value="CAD">CAD</option>
+                            <option value="USD">USD</option>
+                          </select>
+                        </label>
+                        {invoiceEditForm.currency === 'USD' && (
+                          <label>
+                            Invoice rate (1 USD in CAD)
+                            <input
+                              type="number"
+                              value={invoiceEditForm.cadExchangeRate || ''}
+                              onChange={(e) =>
+                                setInvoiceEditForm((prev) => ({ ...prev, cadExchangeRate: Number(e.target.value) || 0 }))
+                              }
+                              min="0.0001"
+                              step="0.0001"
+                            />
+                          </label>
+                        )}
+                        <label>
                           Issue Date
                           <input
                             type="date"
@@ -3941,6 +4120,18 @@ function InvoicesPage({
                             }
                           />
                         </label>
+                        {invoiceEditForm.currency === 'USD' && (
+                          <label>
+                            CAD Received
+                            <input
+                              type="number"
+                              value={invoiceEditForm.paidAmountCad}
+                              onChange={(e) =>
+                                setInvoiceEditForm((prev) => ({ ...prev, paidAmountCad: Number(e.target.value) || 0 }))
+                              }
+                            />
+                          </label>
+                        )}
                         <label className="invoice-field-span">
                           Payment Channel
                           <select
@@ -3952,6 +4143,7 @@ function InvoicesPage({
                               }))
                             }
                           >
+                            <option>Stripe</option>
                             <option>Interac e-Transfer</option>
                             <option>E-Transfer</option>
                             <option>Interac</option>
