@@ -382,6 +382,32 @@ function isValidClientPostalCode(country: ClientCountry, value: string): boolean
     : /^[A-Z]\d[A-Z] \d[A-Z]\d$/.test(normalized)
 }
 
+function getClientValidationError(client: {
+  name: string
+  company: string
+  email: string
+  streetAddress: string
+  city: string
+  country: ClientCountry
+  province: string
+  postalCode: string
+}): string | null {
+  if (!client.name.trim()) return 'Name is required.'
+  if (!client.company.trim()) return 'Company is required.'
+  if (client.email.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(client.email.trim())) {
+    return 'Enter a valid email address or leave Email empty.'
+  }
+  if (!client.streetAddress.trim()) return 'Street Address is required.'
+  if (!client.city.trim()) return 'City is required.'
+  if (!client.province.trim()) return `${client.country === 'US' ? 'State' : 'Province'} is required.`
+  if (!isValidClientPostalCode(client.country, client.postalCode)) {
+    return client.country === 'US'
+      ? 'Enter a valid ZIP Code (12345 or 12345-6789).'
+      : 'Enter a valid Postal Code (A1A 1A1).'
+  }
+  return null
+}
+
 type InvoicePaymentBlock = {
   hasContent: boolean
   eftLines: { label: string; value: string }[]
@@ -2980,6 +3006,7 @@ function CreateInvoicePage({
   const [clientQuery, setClientQuery] = useState(clientName)
   const [showClientOptions, setShowClientOptions] = useState(false)
   const [showAddClientModal, setShowAddClientModal] = useState(false)
+  const [newClientSaveError, setNewClientSaveError] = useState<string | null>(null)
   const [newClient, setNewClient] = useState({
     name: '',
     company: '',
@@ -3052,20 +3079,17 @@ function CreateInvoicePage({
       company: clientQuery.trim(),
     }))
     setShowClientOptions(false)
+    setNewClientSaveError(null)
     setShowAddClientModal(true)
   }
 
   const saveNewClient = () => {
-    if (
-      !newClient.name.trim() ||
-      !newClient.company.trim() ||
-      !newClient.email.trim() ||
-      !newClient.streetAddress.trim() ||
-      !newClient.city.trim() ||
-      !newClient.province.trim() ||
-      !isValidClientPostalCode(newClient.country, newClient.postalCode)
-    )
+    const validationError = getClientValidationError(newClient)
+    if (validationError) {
+      setNewClientSaveError(validationError)
       return
+    }
+    setNewClientSaveError(null)
     const created: ClientRecord = {
       id: getNextClientId(clients),
       name: newClient.name.trim(),
@@ -3098,7 +3122,7 @@ function CreateInvoicePage({
           gstHstNumber: '',
         })
       } catch (err) {
-        window.alert(err instanceof Error ? err.message : 'Could not save client')
+        setNewClientSaveError(err instanceof Error ? err.message : 'Could not save client')
       }
     })()
   }
@@ -3402,9 +3426,13 @@ function CreateInvoicePage({
           <div className="inline-modal">
             <h3>Add New Client</h3>
             <p className="muted">Create client without leaving invoice screen.</p>
-            <div className="form-grid">
+            <p className="required-fields-note"><span aria-hidden="true">*</span> Required fields</p>
+            {newClientSaveError && (
+              <p className="form-validation-error" role="alert">{newClientSaveError}</p>
+            )}
+            <div className="form-grid" onChange={() => setNewClientSaveError(null)}>
               <label>
-                Company
+                Company <span className="required-mark" aria-hidden="true">*</span>
                 <input
                   value={newClient.company}
                   onChange={(e) => setNewClient((prev) => ({ ...prev, company: e.target.value }))}
@@ -3412,7 +3440,7 @@ function CreateInvoicePage({
                 />
               </label>
               <label>
-                Contact Name
+                Contact Name <span className="required-mark" aria-hidden="true">*</span>
                 <input
                   value={newClient.name}
                   onChange={(e) => setNewClient((prev) => ({ ...prev, name: e.target.value }))}
@@ -3420,8 +3448,9 @@ function CreateInvoicePage({
                 />
               </label>
               <label>
-                Email
+                Email (optional)
                 <input
+                  type="email"
                   value={newClient.email}
                   onChange={(e) => setNewClient((prev) => ({ ...prev, email: e.target.value }))}
                   placeholder="name@company.com"
@@ -3436,7 +3465,7 @@ function CreateInvoicePage({
                 />
               </label>
               <label>
-                Street Address
+                Street Address <span className="required-mark" aria-hidden="true">*</span>
                 <textarea
                   rows={2}
                   value={newClient.streetAddress}
@@ -3445,7 +3474,7 @@ function CreateInvoicePage({
                 />
               </label>
               <label>
-                City
+                City <span className="required-mark" aria-hidden="true">*</span>
                 <input
                   value={newClient.city}
                   onChange={(e) => setNewClient((prev) => ({ ...prev, city: e.target.value }))}
@@ -3453,7 +3482,7 @@ function CreateInvoicePage({
                 />
               </label>
               <label>
-                Country
+                Country <span className="required-mark" aria-hidden="true">*</span>
                 <select
                   value={newClient.country}
                   onChange={(e) =>
@@ -3470,7 +3499,7 @@ function CreateInvoicePage({
                 </select>
               </label>
               <label>
-                {newClient.country === 'US' ? 'State' : 'Province'}
+                {newClient.country === 'US' ? 'State' : 'Province'} <span className="required-mark" aria-hidden="true">*</span>
                 <select
                   value={newClient.province}
                   onChange={(e) => setNewClient((prev) => ({ ...prev, province: e.target.value }))}
@@ -3484,7 +3513,7 @@ function CreateInvoicePage({
                 </select>
               </label>
               <label>
-                {newClient.country === 'US' ? 'ZIP Code' : 'Postal Code'}
+                {newClient.country === 'US' ? 'ZIP Code' : 'Postal Code'} <span className="required-mark" aria-hidden="true">*</span>
                 <input
                   value={newClient.postalCode}
                   onChange={(e) =>
@@ -3514,7 +3543,7 @@ function CreateInvoicePage({
               <button className="primary" onClick={saveNewClient}>
                 Save Client
               </button>
-              <button onClick={() => setShowAddClientModal(false)}>Cancel</button>
+              <button onClick={() => { setShowAddClientModal(false); setNewClientSaveError(null) }}>Cancel</button>
             </div>
           </div>
         </div>
@@ -4038,6 +4067,7 @@ function ClientsPage({
 
   const openAddClientModal = () => {
     setEditingClientId(null)
+    setClientSaveError(null)
     setClientForm({
       name: '',
       email: '',
@@ -4055,6 +4085,7 @@ function ClientsPage({
 
   const openEditClientModal = (client: ClientRecord) => {
     setEditingClientId(client.id)
+    setClientSaveError(null)
     setClientForm({
       name: client.name,
       email: client.email,
@@ -4071,17 +4102,12 @@ function ClientsPage({
   }
 
   const saveClient = () => {
-    if (
-      !clientForm.name.trim() ||
-      !clientForm.company.trim() ||
-      !clientForm.email.trim() ||
-      !clientForm.streetAddress.trim() ||
-      !clientForm.city.trim() ||
-      !clientForm.province.trim() ||
-      !isValidClientPostalCode(clientForm.country, clientForm.postalCode) ||
-      clientSaveBusy
-    )
+    if (clientSaveBusy) return
+    const validationError = getClientValidationError(clientForm)
+    if (validationError) {
+      setClientSaveError(validationError)
       return
+    }
     setClientSaveBusy(true)
     setClientSaveError(null)
     void (async () => {
@@ -4195,12 +4221,6 @@ function ClientsPage({
         </div>
       </div>
 
-      {clientSaveError && (
-        <p className="danger" role="alert" style={{ marginBottom: '0.75rem' }}>
-          {clientSaveError}
-        </p>
-      )}
-
       <div className="card section-panel">
         <div className="clients-toolbar">
           <div className="search-box compact">
@@ -4291,9 +4311,13 @@ function ClientsPage({
           <div className="inline-modal">
             <h3>{editingClientId ? 'Quick Edit Client' : 'Add New Client'}</h3>
             <p className="muted">Update client details without leaving this page.</p>
-            <div className="form-grid">
+            <p className="required-fields-note"><span aria-hidden="true">*</span> Required fields</p>
+            {clientSaveError && (
+              <p className="form-validation-error" role="alert">{clientSaveError}</p>
+            )}
+            <div className="form-grid" onChange={() => setClientSaveError(null)}>
               <label>
-                Name
+                Name <span className="required-mark" aria-hidden="true">*</span>
                 <input
                   value={clientForm.name}
                   onChange={(e) => setClientForm((prev) => ({ ...prev, name: e.target.value }))}
@@ -4301,7 +4325,7 @@ function ClientsPage({
                 />
               </label>
               <label>
-                Company
+                Company <span className="required-mark" aria-hidden="true">*</span>
                 <input
                   value={clientForm.company}
                   onChange={(e) => setClientForm((prev) => ({ ...prev, company: e.target.value }))}
@@ -4309,8 +4333,9 @@ function ClientsPage({
                 />
               </label>
               <label>
-                Email
+                Email (optional)
                 <input
+                  type="email"
                   value={clientForm.email}
                   onChange={(e) => setClientForm((prev) => ({ ...prev, email: e.target.value }))}
                   placeholder="name@company.com"
@@ -4325,7 +4350,7 @@ function ClientsPage({
                 />
               </label>
               <label>
-                Street Address
+                Street Address <span className="required-mark" aria-hidden="true">*</span>
                 <textarea
                   rows={2}
                   value={clientForm.streetAddress}
@@ -4334,7 +4359,7 @@ function ClientsPage({
                 />
               </label>
               <label>
-                City
+                City <span className="required-mark" aria-hidden="true">*</span>
                 <input
                   value={clientForm.city}
                   onChange={(e) => setClientForm((prev) => ({ ...prev, city: e.target.value }))}
@@ -4342,7 +4367,7 @@ function ClientsPage({
                 />
               </label>
               <label>
-                Country
+                Country <span className="required-mark" aria-hidden="true">*</span>
                 <select
                   value={clientForm.country}
                   onChange={(e) =>
@@ -4359,7 +4384,7 @@ function ClientsPage({
                 </select>
               </label>
               <label>
-                {clientForm.country === 'US' ? 'State' : 'Province'}
+                {clientForm.country === 'US' ? 'State' : 'Province'} <span className="required-mark" aria-hidden="true">*</span>
                 <select
                   value={clientForm.province}
                   onChange={(e) => setClientForm((prev) => ({ ...prev, province: e.target.value }))}
@@ -4373,7 +4398,7 @@ function ClientsPage({
                 </select>
               </label>
               <label>
-                {clientForm.country === 'US' ? 'ZIP Code' : 'Postal Code'}
+                {clientForm.country === 'US' ? 'ZIP Code' : 'Postal Code'} <span className="required-mark" aria-hidden="true">*</span>
                 <input
                   value={clientForm.postalCode}
                   onChange={(e) =>
@@ -4403,7 +4428,7 @@ function ClientsPage({
               <button className="primary" onClick={saveClient}>
                 {editingClientId ? 'Save Changes' : 'Save Client'}
               </button>
-              <button onClick={() => setShowClientModal(false)}>Cancel</button>
+              <button onClick={() => { setShowClientModal(false); setClientSaveError(null) }}>Cancel</button>
             </div>
           </div>
         </div>
