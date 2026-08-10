@@ -1986,7 +1986,17 @@ function App() {
                 />
               }
             />
-            <Route path="/clients" element={<ClientsPage clients={clients} onUpdateClients={updateClients} onDeleteClient={handleDeleteClient} />} />
+            <Route
+              path="/clients"
+              element={
+                <ClientsPage
+                  clients={clients}
+                  invoices={invoices}
+                  onUpdateClients={updateClients}
+                  onDeleteClient={handleDeleteClient}
+                />
+              }
+            />
           </Routes>
         </div>
       </main>
@@ -4319,10 +4329,12 @@ function InvoicesPage({
 
 function ClientsPage({
   clients,
+  invoices,
   onUpdateClients,
   onDeleteClient,
 }: {
   clients: ClientRecord[]
+  invoices: InvoiceRecord[]
   onUpdateClients: (clients: ClientRecord[]) => Promise<void>
   onDeleteClient: (clientId: string, clientIdConfirm: string) => Promise<void>
 }) {
@@ -4458,6 +4470,19 @@ function ClientsPage({
     setDeleteError(null)
   }
 
+  const invoicedCadByClientId = useMemo(() => {
+    const totals = new Map<string, number>()
+    for (const client of clients) {
+      const legacyLabels = new Set([`${client.company} (${client.name})`, client.company, client.name])
+      const total = invoices.reduce((sum, invoice) => {
+        const matchesClient = invoice.clientId === client.id || (!invoice.clientId && legacyLabels.has(invoice.client))
+        return matchesClient ? sum + invoiceTotalCad(invoice) : sum
+      }, 0)
+      totals.set(client.id, total)
+    }
+    return totals
+  }, [clients, invoices])
+
   const confirmDeleteClient = () => {
     if (!deleteTarget) return
     const expected = formatClientIdDisplay(deleteTarget.id)
@@ -4493,7 +4518,7 @@ function ClientsPage({
     .sort((a, b) => {
       if (clientSort === 'name-asc') return a.name.localeCompare(b.name)
       if (clientSort === 'name-desc') return b.name.localeCompare(a.name)
-      return b.totalInvoiced - a.totalInvoiced
+      return (invoicedCadByClientId.get(b.id) ?? 0) - (invoicedCadByClientId.get(a.id) ?? 0)
     })
 
   return (
@@ -4545,7 +4570,7 @@ function ClientsPage({
             <strong>Client ID</strong>
             <strong>GST/HST</strong>
             <strong>Location</strong>
-            <strong>Total</strong>
+            <strong>Total invoiced (CAD)</strong>
             <strong>Actions</strong>
           </div>
           {filteredClients.map((client) => (
@@ -4563,7 +4588,7 @@ function ClientsPage({
               <span data-label="Location">
                 {client.city}, {client.province}, {client.country === 'US' ? 'USA' : 'Canada'}
               </span>
-              <strong data-label="Total">${client.totalInvoiced.toFixed(2)}</strong>
+              <strong data-label="Total invoiced (CAD)">{formatCad(invoicedCadByClientId.get(client.id) ?? 0)}</strong>
               <div className="row-actions cell-actions" data-label="Actions">
                 <button className="icon-btn" title="Quick Edit" aria-label="Quick Edit" onClick={() => openEditClientModal(client)}>
                   <UiIcon name="edit" />
