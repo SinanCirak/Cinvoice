@@ -87,6 +87,8 @@ type InvoiceRecord = {
   }[]
 }
 
+type ClientCountry = 'CA' | 'US'
+
 type ClientRecord = {
   id: string
   name: string
@@ -95,6 +97,7 @@ type ClientRecord = {
   company: string
   streetAddress: string
   city: string
+  country: ClientCountry
   province: string
   postalCode: string
   gstHstNumber: string
@@ -172,6 +175,60 @@ const CANADA_PROVINCES = [
   'QC',
   'SK',
   'YT',
+] as const
+
+const US_STATES = [
+  'AL',
+  'AK',
+  'AZ',
+  'AR',
+  'CA',
+  'CO',
+  'CT',
+  'DE',
+  'FL',
+  'GA',
+  'HI',
+  'ID',
+  'IL',
+  'IN',
+  'IA',
+  'KS',
+  'KY',
+  'LA',
+  'ME',
+  'MD',
+  'MA',
+  'MI',
+  'MN',
+  'MS',
+  'MO',
+  'MT',
+  'NE',
+  'NV',
+  'NH',
+  'NJ',
+  'NM',
+  'NY',
+  'NC',
+  'ND',
+  'OH',
+  'OK',
+  'OR',
+  'PA',
+  'RI',
+  'SC',
+  'SD',
+  'TN',
+  'TX',
+  'UT',
+  'VT',
+  'VA',
+  'WA',
+  'WV',
+  'WI',
+  'WY',
+  'DC',
 ] as const
 
 type UiIconName = 'search' | 'filter' | 'columns' | 'edit' | 'save' | 'view' | 'check' | 'trash' | 'menu' | 'close'
@@ -311,6 +368,18 @@ function normalizeCanadianPostalCode(value: string): string {
   const cleaned = value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6)
   if (cleaned.length <= 3) return cleaned
   return `${cleaned.slice(0, 3)} ${cleaned.slice(3)}`
+}
+
+function normalizeUsZipCode(value: string): string {
+  const digits = value.replace(/\D/g, '').slice(0, 9)
+  return digits.length > 5 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : digits
+}
+
+function isValidClientPostalCode(country: ClientCountry, value: string): boolean {
+  const normalized = value.trim().toUpperCase()
+  return country === 'US'
+    ? /^\d{5}(?:-\d{4})?$/.test(normalized)
+    : /^[A-Z]\d[A-Z] \d[A-Z]\d$/.test(normalized)
 }
 
 type InvoicePaymentBlock = {
@@ -655,7 +724,9 @@ function normalizeWorkspace(parsed: StoredWorkspaceV1): LoadedWorkspaceState {
   const profile: CompanyProfile = { ...initialProfile, ...(parsed.profile ?? {}) }
   const catalog: CatalogItem[] = Array.isArray(parsed.catalog) ? parsed.catalog : []
   const invoices: InvoiceRecord[] = Array.isArray(parsed.invoices) ? parsed.invoices : []
-  const clients: ClientRecord[] = Array.isArray(parsed.clients) ? parsed.clients : []
+  const clients: ClientRecord[] = Array.isArray(parsed.clients)
+    ? parsed.clients.map((client) => ({ ...client, country: client.country === 'US' ? 'US' : 'CA' }))
+    : []
   const draftLines: DraftInvoiceLine[] = Array.isArray(parsed.draftLines)
     ? parsed.draftLines
     : []
@@ -1238,6 +1309,8 @@ function App() {
           clientBottom += addrStep
         }
       }
+      doc.text(billToClient.country === 'US' ? 'United States' : 'Canada', mL + 2, clientBottom)
+      clientBottom += addrStep
       const phone = billToClient.phone.trim()
       const email = billToClient.email.trim()
       if (phone || email) {
@@ -2914,6 +2987,7 @@ function CreateInvoicePage({
     phone: '',
     streetAddress: '',
     city: '',
+    country: 'CA' as ClientCountry,
     province: '',
     postalCode: '',
     gstHstNumber: '',
@@ -2989,8 +3063,7 @@ function CreateInvoicePage({
       !newClient.streetAddress.trim() ||
       !newClient.city.trim() ||
       !newClient.province.trim() ||
-      !newClient.postalCode.trim() ||
-      !newClient.gstHstNumber.trim()
+      !isValidClientPostalCode(newClient.country, newClient.postalCode)
     )
       return
     const created: ClientRecord = {
@@ -3001,6 +3074,7 @@ function CreateInvoicePage({
       phone: newClient.phone.trim(),
       streetAddress: newClient.streetAddress.trim(),
       city: newClient.city.trim(),
+      country: newClient.country,
       province: newClient.province.trim().toUpperCase(),
       postalCode: newClient.postalCode.trim().toUpperCase(),
       gstHstNumber: newClient.gstHstNumber.trim(),
@@ -3018,6 +3092,7 @@ function CreateInvoicePage({
           phone: '',
           streetAddress: '',
           city: '',
+          country: 'CA',
           province: '',
           postalCode: '',
           gstHstNumber: '',
@@ -3119,6 +3194,7 @@ function CreateInvoicePage({
                       .join(', ')
                     return cityLine ? <div>{cityLine}</div> : null
                   })()}
+                  <div>{matchedBillToClient.country === 'US' ? 'United States' : 'Canada'}</div>
                   {(matchedBillToClient.phone || matchedBillToClient.email) && (
                     <div style={{ marginTop: 4 }}>
                       {[matchedBillToClient.phone, matchedBillToClient.email].filter(Boolean).join(' · ')}
@@ -3377,13 +3453,30 @@ function CreateInvoicePage({
                 />
               </label>
               <label>
-                Province
+                Country
+                <select
+                  value={newClient.country}
+                  onChange={(e) =>
+                    setNewClient((prev) => ({
+                      ...prev,
+                      country: e.target.value as ClientCountry,
+                      province: '',
+                      postalCode: '',
+                    }))
+                  }
+                >
+                  <option value="CA">Canada</option>
+                  <option value="US">United States</option>
+                </select>
+              </label>
+              <label>
+                {newClient.country === 'US' ? 'State' : 'Province'}
                 <select
                   value={newClient.province}
                   onChange={(e) => setNewClient((prev) => ({ ...prev, province: e.target.value }))}
                 >
                   <option value="">Select</option>
-                  {CANADA_PROVINCES.map((province) => (
+                  {(newClient.country === 'US' ? US_STATES : CANADA_PROVINCES).map((province) => (
                     <option key={province} value={province}>
                       {province}
                     </option>
@@ -3391,18 +3484,25 @@ function CreateInvoicePage({
                 </select>
               </label>
               <label>
-                Postal Code
+                {newClient.country === 'US' ? 'ZIP Code' : 'Postal Code'}
                 <input
                   value={newClient.postalCode}
                   onChange={(e) =>
-                    setNewClient((prev) => ({ ...prev, postalCode: normalizeCanadianPostalCode(e.target.value) }))
+                    setNewClient((prev) => ({
+                      ...prev,
+                      postalCode:
+                        prev.country === 'US'
+                          ? normalizeUsZipCode(e.target.value)
+                          : normalizeCanadianPostalCode(e.target.value),
+                    }))
                   }
-                  placeholder="A1A 1A1"
-                  maxLength={7}
+                  placeholder={newClient.country === 'US' ? '12345 or 12345-6789' : 'A1A 1A1'}
+                  maxLength={newClient.country === 'US' ? 10 : 7}
+                  inputMode={newClient.country === 'US' ? 'numeric' : 'text'}
                 />
               </label>
               <label>
-                Client GST/HST Number
+                {newClient.country === 'US' ? 'Tax ID (optional)' : 'Client GST/HST Number (optional)'}
                 <input
                   value={newClient.gstHstNumber}
                   onChange={(e) => setNewClient((prev) => ({ ...prev, gstHstNumber: e.target.value }))}
@@ -3930,6 +4030,7 @@ function ClientsPage({
     company: '',
     streetAddress: '',
     city: '',
+    country: 'CA' as ClientCountry,
     province: '',
     postalCode: '',
     gstHstNumber: '',
@@ -3944,6 +4045,7 @@ function ClientsPage({
       company: '',
       streetAddress: '',
       city: '',
+      country: 'CA',
       province: '',
       postalCode: '',
       gstHstNumber: '',
@@ -3960,6 +4062,7 @@ function ClientsPage({
       company: client.company,
       streetAddress: client.streetAddress,
       city: client.city,
+      country: client.country,
       province: client.province,
       postalCode: client.postalCode,
       gstHstNumber: client.gstHstNumber,
@@ -3975,7 +4078,7 @@ function ClientsPage({
       !clientForm.streetAddress.trim() ||
       !clientForm.city.trim() ||
       !clientForm.province.trim() ||
-      !clientForm.postalCode.trim() ||
+      !isValidClientPostalCode(clientForm.country, clientForm.postalCode) ||
       clientSaveBusy
     )
       return
@@ -3995,6 +4098,7 @@ function ClientsPage({
                     company: clientForm.company.trim(),
                     streetAddress: clientForm.streetAddress.trim(),
                     city: clientForm.city.trim(),
+                    country: clientForm.country,
                     province: clientForm.province.trim().toUpperCase(),
                     postalCode: clientForm.postalCode.trim().toUpperCase(),
                     gstHstNumber: clientForm.gstHstNumber.trim(),
@@ -4011,6 +4115,7 @@ function ClientsPage({
             company: clientForm.company.trim(),
             streetAddress: clientForm.streetAddress.trim(),
             city: clientForm.city.trim(),
+            country: clientForm.country,
             province: clientForm.province.trim().toUpperCase(),
             postalCode: clientForm.postalCode.trim().toUpperCase(),
             gstHstNumber: clientForm.gstHstNumber.trim(),
@@ -4071,7 +4176,7 @@ function ClientsPage({
 
   const filteredClients = clients
     .filter((client) =>
-      `${client.name} ${client.company} ${client.email} ${client.phone} ${client.streetAddress} ${client.city} ${client.province} ${client.postalCode} ${client.gstHstNumber}`
+      `${client.name} ${client.company} ${client.email} ${client.phone} ${client.streetAddress} ${client.city} ${client.country} ${client.province} ${client.postalCode} ${client.gstHstNumber}`
         .toLowerCase()
         .includes(clientSearch.toLowerCase()),
     )
@@ -4152,7 +4257,7 @@ function ClientsPage({
               <span data-label="Client ID">{formatClientIdDisplay(client.id)}</span>
               <span data-label="GST/HST">{client.gstHstNumber || '-'}</span>
               <span data-label="Location">
-                {client.city}, {client.province}
+                {client.city}, {client.province}, {client.country === 'US' ? 'USA' : 'Canada'}
               </span>
               <strong data-label="Total">${client.totalInvoiced.toFixed(2)}</strong>
               <div className="row-actions cell-actions" data-label="Actions">
@@ -4237,13 +4342,30 @@ function ClientsPage({
                 />
               </label>
               <label>
-                Province
+                Country
+                <select
+                  value={clientForm.country}
+                  onChange={(e) =>
+                    setClientForm((prev) => ({
+                      ...prev,
+                      country: e.target.value as ClientCountry,
+                      province: '',
+                      postalCode: '',
+                    }))
+                  }
+                >
+                  <option value="CA">Canada</option>
+                  <option value="US">United States</option>
+                </select>
+              </label>
+              <label>
+                {clientForm.country === 'US' ? 'State' : 'Province'}
                 <select
                   value={clientForm.province}
                   onChange={(e) => setClientForm((prev) => ({ ...prev, province: e.target.value }))}
                 >
                   <option value="">Select</option>
-                  {CANADA_PROVINCES.map((province) => (
+                  {(clientForm.country === 'US' ? US_STATES : CANADA_PROVINCES).map((province) => (
                     <option key={province} value={province}>
                       {province}
                     </option>
@@ -4251,18 +4373,25 @@ function ClientsPage({
                 </select>
               </label>
               <label>
-                Postal Code
+                {clientForm.country === 'US' ? 'ZIP Code' : 'Postal Code'}
                 <input
                   value={clientForm.postalCode}
                   onChange={(e) =>
-                    setClientForm((prev) => ({ ...prev, postalCode: normalizeCanadianPostalCode(e.target.value) }))
+                    setClientForm((prev) => ({
+                      ...prev,
+                      postalCode:
+                        prev.country === 'US'
+                          ? normalizeUsZipCode(e.target.value)
+                          : normalizeCanadianPostalCode(e.target.value),
+                    }))
                   }
-                  placeholder="A1A 1A1"
-                  maxLength={7}
+                  placeholder={clientForm.country === 'US' ? '12345 or 12345-6789' : 'A1A 1A1'}
+                  maxLength={clientForm.country === 'US' ? 10 : 7}
+                  inputMode={clientForm.country === 'US' ? 'numeric' : 'text'}
                 />
               </label>
               <label>
-                GST/HST Number
+                {clientForm.country === 'US' ? 'Tax ID (optional)' : 'GST/HST Number (optional)'}
                 <input
                   value={clientForm.gstHstNumber}
                   onChange={(e) => setClientForm((prev) => ({ ...prev, gstHstNumber: e.target.value }))}
