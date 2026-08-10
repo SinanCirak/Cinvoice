@@ -1252,13 +1252,13 @@ button:focus-visible {
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  grid-template-columns: 1.65fr 0.5fr 0.55fr 1fr 0.58fr 0.58fr auto;
+  grid-template-columns: 1.55fr 0.62fr 0.58fr 0.9fr 0.82fr 0.58fr auto;
 }
 
 .invoice-line-row {
   border: 1px solid #e2e8f0;
   background: #fff;
-  grid-template-columns: 1.65fr 0.5fr 0.55fr 1fr 0.58fr 0.58fr auto;
+  grid-template-columns: 1.55fr 0.62fr 0.58fr 0.9fr 0.82fr 0.58fr auto;
 }
 
 .invoice-tax-cell {

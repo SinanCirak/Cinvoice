@@ -407,7 +407,8 @@ def _invoice_lines_totals(lines: List[Dict[str, Any]]) -> Tuple[float, float, fl
         qty = float(line.get("quantity") or 0)
         price = float(line.get("price") or line.get("customPrice") or line.get("defaultPrice") or 0)
         rate = float(line.get("taxRate") or 0)
-        line_sub = qty * price
+        line_amount = line.get("lineAmount")
+        line_sub = float(line_amount) if line_amount is not None else qty * price
         subtotal += line_sub
         tax += line_sub * rate / 100.0
     total = subtotal + tax
@@ -461,7 +462,8 @@ def _line_to_item(sub: str, invoice_id: str, index: int, line: Dict[str, Any]) -
     qty = float(line.get("quantity") or 0)
     price = float(line.get("price") or line.get("customPrice") or line.get("defaultPrice") or 0)
     rate = float(line.get("taxRate") or 0)
-    line_sub = qty * price
+    line_amount = line.get("lineAmount")
+    line_sub = float(line_amount) if line_amount is not None else qty * price
     line_tax = line_sub * rate / 100.0
     line_total = line_sub + line_tax
     return _to_decimal(
@@ -476,6 +478,7 @@ def _line_to_item(sub: str, invoice_id: str, index: int, line: Dict[str, Any]) -
             "quantity": qty,
             "price": price,
             "taxRate": rate,
+            "lineAmount": round(line_sub, 2),
             "subtotal": round(line_sub, 2),
             "tax": round(line_tax, 2),
             "total": round(line_total, 2),
@@ -510,6 +513,7 @@ def _item_to_invoice(item: Dict[str, Any], line_items: List[Dict[str, Any]]) -> 
                 "quantity": li.get("quantity", 0),
                 "price": li.get("price", 0),
                 "taxRate": li.get("taxRate", 0),
+                "lineAmount": li.get("lineAmount", li.get("subtotal", 0)),
                 "total": li.get("total", 0),
             }
             for li in (_from_decimal(raw) for raw in line_items)

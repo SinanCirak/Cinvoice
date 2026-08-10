@@ -61,6 +61,7 @@ type CatalogItem = {
 type DraftInvoiceLine = CatalogItem & {
   quantity: number
   customPrice: number
+  customTotal?: number
 }
 
 type InvoiceCurrency = 'CAD' | 'USD'
@@ -88,6 +89,7 @@ type InvoiceRecord = {
     quantity: number
     price: number
     taxRate: number
+    lineAmount?: number
     total?: number
   }[]
 }
@@ -402,6 +404,68 @@ function normalizeCanadianPostalCode(value: string): string {
   return `${cleaned.slice(0, 3)} ${cleaned.slice(3)}`
 }
 
+function formatHourDuration(decimalHours: number): string {
+  const totalMinutes = Math.max(0, Math.round(decimalHours * 60))
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  return `${hours}:${String(minutes).padStart(2, '0')}`
+}
+
+function parseHourDuration(value: string): number | null {
+  const raw = value.trim()
+  const durationMatch = /^(\d+):(\d{1,2})$/.exec(raw)
+  if (durationMatch) {
+    const hours = Number(durationMatch[1])
+    const minutes = Number(durationMatch[2])
+    if (minutes >= 60) return null
+    return hours + minutes / 60
+  }
+  const decimal = Number(raw)
+  return Number.isFinite(decimal) && decimal >= 0 ? decimal : null
+}
+
+function InvoiceQuantityInput({
+  value,
+  unit,
+  onChange,
+}: {
+  value: number
+  unit: CatalogItem['unit']
+  onChange: (value: number) => void
+}) {
+  const displayValue = unit === 'Hour' ? formatHourDuration(value) : String(value)
+  const [inputValue, setInputValue] = useState(displayValue)
+
+  useEffect(() => {
+    setInputValue(displayValue)
+  }, [displayValue])
+
+  const commit = () => {
+    const parsed = unit === 'Hour' ? parseHourDuration(inputValue) : Number(inputValue)
+    if (parsed == null || !Number.isFinite(parsed) || parsed < 0) {
+      setInputValue(displayValue)
+      return
+    }
+    onChange(parsed)
+    setInputValue(unit === 'Hour' ? formatHourDuration(parsed) : String(parsed))
+  }
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      value={inputValue}
+      onChange={(e) => setInputValue(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') e.currentTarget.blur()
+      }}
+      aria-label={unit === 'Hour' ? 'Duration (H:MM or decimal hours)' : 'Quantity'}
+      title={unit === 'Hour' ? 'Enter H:MM (for example 1:30) or decimal hours (for example 1.5).' : undefined}
+    />
+  )
+}
+
 function normalizeUsZipCode(value: string): string {
   const digits = value.replace(/\D/g, '').slice(0, 9)
   return digits.length > 5 ? `${digits.slice(0, 5)}-${digits.slice(5)}` : digits
@@ -585,10 +649,16 @@ function taxShortLabel(rate: number): string {
   return `${rate}%`
 }
 
+function draftLineSubtotal(line: DraftInvoiceLine): number {
+  return typeof line.customTotal === 'number' && line.customTotal >= 0
+    ? line.customTotal
+    : line.quantity * line.customPrice
+}
+
 function aggregateTaxByRate(lines: DraftInvoiceLine[]): { rate: number; amount: number; label: string }[] {
   const map = new Map<number, number>()
   for (const line of lines) {
-    const base = line.quantity * line.customPrice
+    const base = draftLineSubtotal(line)
     const t = base * (line.taxRate / 100)
     map.set(line.taxRate, (map.get(line.taxRate) ?? 0) + t)
   }
@@ -1201,7 +1271,7 @@ function App() {
   )
 
   const totals = useMemo(() => {
-    const subTotalRaw = invoiceDraftLines.reduce((acc, line) => acc + line.quantity * line.customPrice, 0)
+    const subTotalRaw = invoiceDraftLines.reduce((acc, line) => acc + draftLineSubtotal(line), 0)
     const discountedSubTotal = Math.max(0, subTotalRaw - meta.discount)
     const taxByRate = aggregateTaxByRate(invoiceDraftLines)
     const taxTotal = taxByRate.reduce((acc, row) => acc + row.amount, 0)
@@ -1228,7 +1298,7 @@ function App() {
     ])
   }
 
-  const updateLine = (index: number, key: 'quantity' | 'customPrice', value: number) => {
+  const updateLine = (index: number, key: 'quantity' | 'customPrice' | 'customTotal', value: number | undefined) => {
     setDraftLines((prev) =>
       prev.map((line, i) => (i === index ? { ...line, [key]: Number.isNaN(value) ? 0 : value } : line)),
     )
@@ -1470,7 +1540,7 @@ function App() {
 
     let y = drawLineItemsHeader(startY)
     invoiceDraftLines.forEach((line) => {
-      const amount = line.quantity * line.customPrice
+      const amount = draftLineSubtotal(line)
       const rowTax = amount * (line.taxRate / 100)
       const taxBits = doc.splitTextToSize(`${invoiceMoney(rowTax)}\n${taxLabelForRate(line.taxRate)}`, 36)
       const rowH = Math.max(9, taxBits.length * 3.4 + 5)
@@ -1481,7 +1551,11 @@ function App() {
       doc.setTextColor(31, 41, 55)
       doc.setFontSize(9)
       doc.text(line.name, mL + 2, y, { maxWidth: 78 })
-      doc.text(`${line.quantity} ${line.unit}`, mL + 96, y)
+      doc.text(
+        line.unit === 'Hour' ? `${formatHourDuration(line.quantity)} hrs` : `${line.quantity} ${line.unit}`,
+        mL + 96,
+        y,
+      )
       doc.text(invoiceMoney(line.customPrice), mL + 112, y)
       doc.setFontSize(7.5)
       doc.setTextColor(71, 85, 105)
@@ -1651,6 +1725,7 @@ function App() {
       quantity: line.quantity,
       price: line.customPrice,
       taxRate: line.taxRate,
+      lineAmount: draftLineSubtotal(line),
     }))
 
     const newRecord: InvoiceRecord = {
@@ -3065,7 +3140,7 @@ function CreateInvoicePage({
   catalog: CatalogItem[]
   addCatalogItem: (id: number) => void
   draftLines: DraftInvoiceLine[]
-  updateLine: (index: number, key: 'quantity' | 'customPrice', value: number) => void
+  updateLine: (index: number, key: 'quantity' | 'customPrice' | 'customTotal', value: number | undefined) => void
   removeLine: (index: number) => void
   totals: {
     subTotalRaw: number
@@ -3412,17 +3487,18 @@ function CreateInvoicePage({
             <p className="muted" style={{ marginTop: 0 }}>
               {isUsCustomer
                 ? 'US customer: GST/HST is automatically set to 0%.'
-                : 'Per-line HST/GST uses each catalog item tax rate.'}
+                : 'Per-line HST/GST uses each catalog item tax rate.'}{' '}
+              Hour quantities accept H:MM or decimal hours (1:30 = 1.5 hours).
             </p>
             <div className="table-scroll">
               <p className="mobile-table-scroll-hint">Swipe for all columns</p>
               <div className="invoice-line-table">
               <div className="invoice-line-head">
                 <span>Description</span>
-                <span>Qty</span>
+                <span>Qty / Duration</span>
                 <span>Rate</span>
                 <span>{isUsCustomer ? 'Tax (0%)' : 'Tax (HST/GST)'}</span>
-                <span>Line</span>
+                <span>Earned / Total</span>
                 <span>Tax $</span>
                 <span />
               </div>
@@ -3433,16 +3509,17 @@ function CreateInvoicePage({
                 </div>
               )}
               {draftLines.map((line, index) => {
-                const lineSub = line.quantity * line.customPrice
+                const calculatedLineSub = line.quantity * line.customPrice
+                const lineSub = draftLineSubtotal(line)
                 const effectiveTaxRate = isUsCustomer ? 0 : line.taxRate
                 const lineTax = lineSub * (effectiveTaxRate / 100)
                 return (
                   <div key={`${line.id}-${index}`} className="invoice-line-row">
                     <span>{line.name}</span>
-                    <input
-                      type="number"
+                    <InvoiceQuantityInput
                       value={line.quantity}
-                      onChange={(e) => updateLine(index, 'quantity', Number(e.target.value))}
+                      unit={line.unit}
+                      onChange={(value) => updateLine(index, 'quantity', value)}
                     />
                     <input
                       type="number"
@@ -3453,7 +3530,22 @@ function CreateInvoicePage({
                       <strong>{taxShortLabel(effectiveTaxRate)}</strong>
                       <small>{taxLabelForRate(effectiveTaxRate)}</small>
                     </div>
-                    <span>{formatMoney(lineSub, meta.currency)}</span>
+                    <input
+                      type="number"
+                      value={line.customTotal ?? ''}
+                      onChange={(e) =>
+                        updateLine(
+                          index,
+                          'customTotal',
+                          e.target.value === '' ? undefined : Math.max(0, Number(e.target.value) || 0),
+                        )
+                      }
+                      placeholder={calculatedLineSub.toFixed(2)}
+                      min="0"
+                      step="0.01"
+                      aria-label={`Earned or line total for ${line.name}`}
+                      title="Optional. Enter the platform Earned amount; leave empty to use duration × rate."
+                    />
                     <span>{formatMoney(lineTax, meta.currency)}</span>
                     <button type="button" onClick={() => removeLine(index)}>
                       Remove
